@@ -28,13 +28,14 @@ else:
 @eqx.filter_jit
 def train_batch(
     model, optimizer, opt_state, key, batch_size, max_length, flow_coeff,
-    project_flow_gradient=False,
+    project_flow_gradient=False, flow_penalty="raw",
 ):
     model, opt_state, key, loss, trajectories = train_step(
         model, optimizer, opt_state, key, batch_size,
         max_length=max_length, return_trajectories=True,
         flow_regularization_coeff=flow_coeff, return_db_loss=True,
         project_flow_gradient=project_flow_gradient,
+        flow_penalty=flow_penalty,
     )
     # Grid visits include the first cell and exclude the sink and padding.
     lengths = (trajectories[..., 0] != -1).sum(axis=1)
@@ -49,13 +50,13 @@ def train_batch(
 @eqx.filter_jit
 def train_runs(
     models, optimizer, opt_states, keys, batch_size, max_length, flow_coeffs,
-    project_flow_gradient=False,
+    project_flow_gradient=False, flow_penalty="raw",
 ):
     return eqx.filter_vmap(
         train_batch,
-        in_axes=(eqx.if_array(0), None, eqx.if_array(0), 0, None, None, 0, None),
+        in_axes=(eqx.if_array(0), None, eqx.if_array(0), 0, None, None, 0, None, None),
     )(models, optimizer, opt_states, keys, batch_size, max_length, flow_coeffs,
-      project_flow_gradient)
+      project_flow_gradient, flow_penalty)
 
 
 def positive_int(value):
@@ -89,6 +90,8 @@ def main():
                         help="Adam learning rate for log Z (default: %(default)g).")
     parser.add_argument("--flow-regularization-coeff", type=float, nargs="+", default=[0.001],
                         help="Train one independent run per coefficient in parallel (0 disables the penalty).")
+    parser.add_argument("--flow-penalty", choices=("raw", "normalized", "normalized-stopgrad"),
+                        default="raw", help="Use F(s), F(s)/Z, or F(s)/stop_gradient(Z) as the flow penalty.")
     parser.add_argument("--project-flow-gradient", action="store_true",
                         help="Project the conflicting flow gradient orthogonally to the DB gradient before Adam.")
     parser.add_argument("--output", type=Path, default=Path("hypergrid_metrics.png"))
@@ -122,7 +125,8 @@ def main():
     fig, axes = plt.subplots(4, 1, figsize=(9, 9), sharex=True, layout="constrained")
     grid_label = "×".join([str(side)] * dim)
     fig.suptitle(f"Cyclic Hypergrid {grid_label} · {args.model} (seed {args.seed})\n"
-                 f"log Z LR: {args.log_z_lr:g} · flow projection: {args.project_flow_gradient}")
+                 f"log Z LR: {args.log_z_lr:g} · flow penalty: {args.flow_penalty}\n"
+                 f"flow projection: {args.project_flow_gradient}")
     if args.model == "tabular":
         model = TabularGFNModel(side, dim)
     else:
@@ -167,7 +171,7 @@ def run_experiments(args, model, optimizer, target, exact_log_z):
         for run, coeff in enumerate(args.flow_regularization_coeff):
             timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             mode = "projected" if args.project_flow_gradient else "standard"
-            run_name = (f"{args.model}_{model.side}pow{model.dim}_lambda{coeff:g}_{mode}_seed{args.seed}_"
+            run_name = (f"{args.model}_{model.side}pow{model.dim}_lambda{coeff:g}_{args.flow_penalty}_{mode}_seed{args.seed}_"
                         f"{timestamp}_{uuid4().hex[:8]}")
             log_dir = args.log_dir / run_name
             print(f"TensorBoard run: {log_dir.resolve()}", flush=True)
@@ -187,7 +191,7 @@ def run_experiments(args, model, optimizer, target, exact_log_z):
         for step in range(1, args.steps + 1):
             models, opt_states, keys, losses, mean_lengths, batch_cell_ids = train_runs(
                 models, optimizer, opt_states, keys, args.batch_size, args.max_length, flow_coeffs,
-                args.project_flow_gradient,
+                args.project_flow_gradient, args.flow_penalty,
             )
             losses, mean_lengths, batch_cell_ids, log_z_values = jax.device_get(
                 (losses, mean_lengths, batch_cell_ids, models.get_log_z())

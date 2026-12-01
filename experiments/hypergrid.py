@@ -128,7 +128,7 @@ def get_reward(state, side):
     peak = jnp.all((distance > 0.3) & (distance < 0.4), axis=-1)
     return 1e-3 + 0.5 * outer + 2.0 * peak
 
-def calc_loss(model: BasicGFNModel, trajectory, actions):
+def calc_loss(model: BasicGFNModel, trajectory, actions, flow_penalty="raw"):
     dim, side = model.dim, model.side
 
     length = trajectory.shape[0]
@@ -177,7 +177,16 @@ def calc_loss(model: BasicGFNModel, trajectory, actions):
 
     # total flow
     good_states = trajectory[:, 0] != -1
-    flow_exp = jnp.exp(jnp.where(good_states, flow, 0))
+    if flow_penalty == "raw":
+        penalty_log_flow = flow
+    elif flow_penalty == "normalized":
+        penalty_log_flow = flow - model.get_log_z()
+    elif flow_penalty == "normalized-stopgrad":
+        penalty_log_flow = flow - jax.lax.stop_gradient(model.get_log_z())
+    else:
+        raise ValueError(f"Unknown flow penalty: {flow_penalty!r}")
+
+    flow_exp = jnp.exp(jnp.where(good_states, penalty_log_flow, 0))
     total_flow = jnp.where(good_states, flow_exp, 0).sum()
     total_flow_states = length_to_done
 
@@ -188,7 +197,7 @@ def calc_loss(model: BasicGFNModel, trajectory, actions):
 def train_step(
     model, optimizer, opt_state, key, batch_size=64, *,
     max_length=128, return_trajectories=False, flow_regularization_coeff=0.001,
-    return_db_loss=False, project_flow_gradient=False,
+    return_db_loss=False, project_flow_gradient=False, flow_penalty="raw",
 ):
     key, rollout_key = random.split(key)
     keys = random.split(rollout_key, batch_size)
@@ -199,8 +208,8 @@ def train_step(
 
     def batch_loss(model):
         loss_sums, edge_counts, flow_sums, states_counts = jax.vmap(
-            calc_loss, in_axes=(None, 0, 0)
-        )(model, trajectories, actions)
+            calc_loss, in_axes=(None, 0, 0, None)
+        )(model, trajectories, actions, flow_penalty)
         db_loss = loss_sums.sum() / edge_counts.sum()
         flow_loss = flow_sums.sum() / states_counts.sum()
         return db_loss, flow_loss
