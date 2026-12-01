@@ -4,6 +4,7 @@ import jax
 import jax.numpy as jnp
 from jax import random
 import equinox as eqx
+import numpy as np
 
 
 class BasicGFNModel(eqx.Module):
@@ -127,6 +128,16 @@ def get_reward(state, side):
     outer = jnp.all(distance > 0.25, axis=-1)
     peak = jnp.all((distance > 0.3) & (distance < 0.4), axis=-1)
     return 1e-3 + 0.5 * outer + 2.0 * peak
+
+
+def get_hypergrid_target(side, dim):
+    """Return the flattened reward distribution and exact log Z."""
+    grid_shape = (side,) * dim
+    cells = jnp.indices(grid_shape).reshape(dim, -1).T
+    rewards = np.asarray(get_reward(cells, side), dtype=np.float64)
+    normalizer = rewards.sum()
+    return rewards / normalizer, np.log(normalizer)
+
 
 def calc_loss(model: BasicGFNModel, trajectory, actions, flow_penalty="raw"):
     dim, side = model.dim, model.side

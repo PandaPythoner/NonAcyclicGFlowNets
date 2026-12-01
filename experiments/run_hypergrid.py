@@ -20,9 +20,11 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 if __package__:
-    from .hypergrid import MLPGFNModel, TabularGFNModel, get_reward, train_step
+    from .hypergrid import MLPGFNModel, TabularGFNModel, get_hypergrid_target, train_step
+    from .metrics import endpoint_l1
 else:
-    from hypergrid import MLPGFNModel, TabularGFNModel, get_reward, train_step
+    from hypergrid import MLPGFNModel, TabularGFNModel, get_hypergrid_target, train_step
+    from metrics import endpoint_l1
 
 
 @eqx.filter_jit
@@ -114,12 +116,7 @@ def main():
         {"model": optax.adam(args.lr), "log_z": optax.adam(args.log_z_lr)},
         optimizer_labels,
     )
-    grid_shape = (side,) * dim
-    cells = jnp.indices(grid_shape).reshape(dim, -1).T
-    rewards = np.asarray(get_reward(cells, side), dtype=np.float64)
-    normalizer = rewards.sum()
-    target = rewards / normalizer
-    exact_log_z = np.log(normalizer)
+    target, exact_log_z = get_hypergrid_target(side, dim)
 
     samples = np.arange(1, args.steps + 1) * args.batch_size
     fig, axes = plt.subplots(4, 1, figsize=(9, 9), sharex=True, layout="constrained")
@@ -208,7 +205,7 @@ def run_experiments(args, model, optimizer, target, exact_log_z):
                         counts[run, cell_id] += 1
 
                 completed = counts[run].sum()
-                distance = np.abs(counts[run] / completed - target).sum() if completed else np.nan
+                distance = endpoint_l1(counts[run], target)
                 for history, value in zip(histories[run], (loss, distance, mean_length, log_z)):
                     history.append(float(value))
 
