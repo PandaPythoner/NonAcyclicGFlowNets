@@ -11,7 +11,6 @@ import jax
 import jax.numpy as jnp
 import matplotlib
 import numpy as np
-import optax
 from jax import random
 from tensorboardX import SummaryWriter
 from tqdm.auto import tqdm
@@ -19,12 +18,11 @@ from tqdm.auto import tqdm
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-if __package__:
-    from .hypergrid import MLPGFNModel, TabularGFNModel, get_hypergrid_target, train_step
-    from .metrics import endpoint_l1
-else:
-    from hypergrid import MLPGFNModel, TabularGFNModel, get_hypergrid_target, train_step
-    from metrics import endpoint_l1
+from .hypergrid import MLPGFNModel, TabularGFNModel, get_hypergrid_target, train_step
+from .metrics import endpoint_l1
+from .calibration import log_endpoint_calibration
+from .checkpoints import make_optimizer, optimizer_labels, save_checkpoint
+from .target_l1 import DEFAULT_TARGET_L1_FILE, load_target_l1, log_target_l1, plot_target_l1
 
 
 @eqx.filter_jit
@@ -68,11 +66,6 @@ def positive_int(value):
     return number
 
 
-def optimizer_labels(params):
-    labels = jax.tree.map(lambda _: "model", params)
-    return eqx.tree_at(lambda model: model.log_z, labels, "log_z")
-
-
 def main():
     parser = argparse.ArgumentParser(description="Train a GFlowNet on cyclic Hypergrid.")
     parser.add_argument("--model", choices=("tabular", "mlp"), default="tabular")
@@ -101,6 +94,10 @@ def main():
                         help="Root directory for TensorBoard runs.")
     parser.add_argument("--log-every", type=positive_int, default=100,
                         help="Write metrics and update the progress details every N steps.")
+    parser.add_argument("--log-endpoint-calibration", action="store_true",
+                        help="Log final reward/endpoint calibration from the existing trajectory window.")
+    parser.add_argument("--target-l1-file", type=Path, default=DEFAULT_TARGET_L1_FILE,
+                        help="JSON estimates of ideal-sampler L1 for each grid and window size.")
     args = parser.parse_args()
     if args.side < 2:
         parser.error("--side must be at least 2 for the reward function")
@@ -112,11 +109,9 @@ def main():
         parser.error("--log-z-lr must be finite and positive")
 
     side, dim = args.side, args.dim
-    optimizer = optax.partition(
-        {"model": optax.adam(args.lr), "log_z": optax.adam(args.log_z_lr)},
-        optimizer_labels,
-    )
+    optimizer = make_optimizer(args.lr, args.log_z_lr)
     target, exact_log_z = get_hypergrid_target(side, dim)
+    ideal_l1 = load_target_l1(side, dim, args.window, args.target_l1_file)
 
     samples = np.arange(1, args.steps + 1) * args.batch_size
     fig, axes = plt.subplots(4, 1, figsize=(9, 9), sharex=True, layout="constrained")
@@ -129,7 +124,7 @@ def main():
     else:
         init_key = random.fold_in(random.key(args.seed), 0)
         model = MLPGFNModel(side, dim, key=init_key)
-    histories = run_experiments(args, model, optimizer, target, exact_log_z)
+    histories = run_experiments(args, model, optimizer, target, exact_log_z, ideal_l1)
     for coeff, metrics in zip(args.flow_regularization_coeff, histories):
         for ax, values in zip(axes, metrics):
             ax.plot(samples, values, label=f"λ = {coeff:g}")
@@ -138,17 +133,18 @@ def main():
         ax.set_ylabel(label)
         ax.grid(alpha=0.25)
     axes[0].legend()
+    plot_target_l1(axes[1], ideal_l1)
     exact_line = axes[-1].axhline(exact_log_z, color="0.25", linestyle="--",
                                  label=f"Exact log Z = {exact_log_z:.5f}")
     axes[-1].legend(handles=[exact_line])
-    axes[-1].set_xlabel("Training trajectories sampled")
+    axes[-1].set_xlabel("Training trajectories per model")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(args.output, dpi=160)
     plt.close(fig)
     print(f"Saved {args.output.resolve()}")
 
 
-def run_experiments(args, model, optimizer, target, exact_log_z):
+def run_experiments(args, model, optimizer, target, exact_log_z, ideal_l1=None):
     num_runs = len(args.flow_regularization_coeff)
 
     @eqx.filter_vmap
@@ -164,7 +160,7 @@ def run_experiments(args, model, optimizer, target, exact_log_z):
     histories = [[[], [], [], []] for _ in range(num_runs)]
 
     with ExitStack() as resources:
-        writers, progress_bars = [], []
+        writers, progress_bars, run_dirs, configs = [], [], [], []
         for run, coeff in enumerate(args.flow_regularization_coeff):
             timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             mode = "projected" if args.project_flow_gradient else "standard"
@@ -173,8 +169,11 @@ def run_experiments(args, model, optimizer, target, exact_log_z):
             log_dir = args.log_dir / run_name
             print(f"TensorBoard run: {log_dir.resolve()}", flush=True)
             config = dict(vars(args), side=model.side, dim=model.dim, flow_regularization_coeff=coeff)
+            run_dirs.append(log_dir)
+            configs.append(config)
             writer = resources.enter_context(SummaryWriter(str(log_dir), flush_secs=5))
             writer.add_text("config", json.dumps(config, default=str, indent=2), 0)
+            log_target_l1(writer, ideal_l1, 0)
             writer.add_scalars("log_z/learned", {
                 "learned": float(model.get_log_z()), "exact": float(exact_log_z),
             }, 0)
@@ -220,6 +219,7 @@ def run_experiments(args, model, optimizer, target, exact_log_z):
                     samples = step * args.batch_size
                     for name, value in metrics.items():
                         writer.add_scalar(name, value, samples)
+                    log_target_l1(writer, ideal_l1, samples)
                     writer.add_scalars("log_z/learned", {
                         "learned": float(log_z), "exact": float(exact_log_z),
                     }, samples)
@@ -228,6 +228,27 @@ def run_experiments(args, model, optimizer, target, exact_log_z):
                         log_Z=f"{log_z:.4f}", truncated=f"{truncated:.1%}", refresh=False,
                     )
                 progress.update(1)
+
+        for run, writer in enumerate(writers):
+            def select_run(value):
+                return value[run] if eqx.is_array(value) else value
+
+            checkpoint = save_checkpoint(
+                run_dirs[run], jax.tree.map(select_run, models),
+                jax.tree.map(select_run, opt_states), keys[run], args.steps, configs[run],
+                counts[run], recent[run],
+            )
+            writer.add_text("checkpoint/final", str(checkpoint.resolve()), args.steps * args.batch_size)
+            writer.flush()
+            print(f"Saved final checkpoint: {checkpoint.resolve()}", flush=True)
+
+        if args.log_endpoint_calibration:
+            for run, writer in enumerate(writers):
+                log_endpoint_calibration(
+                    writer, counts[run], target, exact_log_z, len(recent[run]),
+                    args.steps * args.batch_size,
+                )
+            print("Logged final endpoint calibration to TensorBoard.", flush=True)
 
     return histories
 

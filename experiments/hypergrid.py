@@ -71,6 +71,7 @@ class MLPGFNModel(BasicGFNModel):
 
 
 
+
 def valid_actions(state, side):
     return jnp.concatenate((state > 0, state < side - 1, jnp.ones(state.shape[:-1] + (1,), dtype=bool)), axis=-1)
 
